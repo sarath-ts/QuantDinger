@@ -8,6 +8,36 @@ from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+PENDING_ACCOUNT_HEADS_SQL = """
+    WITH eligible AS (
+        SELECT pending_orders.*,
+               CASE WHEN %s THEN COALESCE(credential_id, 0) ELSE id END AS dispatch_account
+        FROM pending_orders
+        WHERE status = 'pending'
+          AND (LOWER(BTRIM(COALESCE(execution_mode, ''))) = 'live') = %s
+          AND COALESCE(last_error, '') <> 'strategyV2.cancellationNeedsReconciliation'
+          AND attempts < max_attempts
+    ), instruments AS (
+        -- Preserve instrument dependencies only within an identified account.
+        -- Legacy rows share a dispatch slot, but may belong to unrelated accounts.
+        SELECT eligible.*, ROW_NUMBER() OVER (
+            PARTITION BY dispatch_account, CASE WHEN COALESCE(credential_id, 0) > 0
+                THEN UPPER(BTRIM(symbol)) ELSE CAST(id AS TEXT) END
+            ORDER BY id
+        ) AS symbol_rank FROM eligible
+    )
+    SELECT * FROM (
+        SELECT instruments.*, ROW_NUMBER() OVER (
+            PARTITION BY dispatch_account ORDER BY priority DESC, id ASC
+        ) AS dispatch_rank FROM instruments WHERE symbol_rank = 1
+          AND (COALESCE(last_error, '') NOT IN
+               ('positionOwnership.accountBusy', 'positionOwnership.ordersPending')
+               OR updated_at < NOW() - INTERVAL '5 seconds')
+    ) AS ready WHERE dispatch_rank = 1
+    ORDER BY priority DESC, id ASC
+    LIMIT %s
+"""
+
 
 def claim_pending_order(order_id: int) -> bool:
     """Claim a pending order only while its optional runtime fence is current."""

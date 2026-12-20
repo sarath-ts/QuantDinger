@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-import math
+import json
 import logging
+import math
 import os
 import re
 import time
 import uuid
 from email.utils import parsedate_to_datetime
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
-from app.utils.exchange_request_budget import ExchangeRateLimitError, SharedRequestBudget
+from app.utils.exchange_request_budget import ExchangeRateLimitError, RequestQuota, SharedRequestBudget
+from app.utils.exchange_request_policy import binance_read_weight, legacy_read_limit
+from app.utils.manual_exchange_request import is_manual_exchange_request
 
 logger = logging.getLogger(__name__)
 
@@ -81,34 +84,41 @@ class BinanceRequestGuard(SharedRequestBudget):
     def _limit(self, seconds, reason="cooldown"):
         return BinanceRateLimitError(seconds, reason)
 
-    def before_request(self, url, method="GET", *, public=False):
+    def before_request(self, url, method="GET", *, public=False, params=None):
         try:
-            return self._before_request(url, method, public=public)
+            return self._before_request(url, method, public=public, params=params)
         except BinanceRateLimitError as exc:
             if _trace_enabled(url):
                 _trace_event(url, method, "blocked", "-", retry_after=math.ceil(exc.retry_after))
             raise
 
-    def _before_request(self, url, method="GET", *, public=False):
+    def _before_request(self, url, method="GET", *, public=False, params=None):
         scope = _scope(url)
-        if not scope:
+        if not scope or is_manual_exchange_request():
             return
         path = urlsplit(url).path
         lane = "background" if public or path.endswith(("/userTrades", "/myTrades")) else "account"
         if method.upper() not in {"GET", "HEAD"}:
             lane = "write"
-        try:
-            limit = max(1, int(os.getenv("BINANCE_REST_READS_PER_SECOND", "5")))
-        except ValueError:
-            limit = 5
-        deadline = time.monotonic() + 2
-        while True:
-            delay, cooldown = self._reserve(scope, lane, limit)
-            if delay <= 0:
-                return
-            if cooldown or time.monotonic() + delay > deadline:
-                raise BinanceRateLimitError(delay)
-            time.sleep(min(delay, 0.1))
+        limit = legacy_read_limit("binance")
+        query = {key: values[-1] for key, values in parse_qs(urlsplit(url).query).items()}
+        query.update(params or {})
+        weight = binance_read_weight(path, query) if lane != "write" else None
+        if limit is None and weight is not None:
+            try:
+                ceiling = max(1, int(os.getenv("BINANCE_REST_WEIGHT_SOFT_LIMIT", "1800")))
+            except ValueError:
+                ceiling = 1800
+            if weight > ceiling:
+                raise self._limit(60, "local read budget")
+            # Bulk scans yield the final 10% to smaller reads. Critical checks retain the full ceiling.
+            reserve = ceiling // 10 if weight >= 40 else min(20, ceiling // 10)
+            quota = RequestQuota("ip:read-weight", ceiling, 60, weight, reserve=reserve)
+            self.admit_quotas(scope, lane, (quota,))
+            if weight >= 40:
+                logger.info("Binance bulk read admitted: path=%s lane=%s weight=%s", path, lane, weight)
+        else:
+            self.admit(scope, lane, limit or 5)
 
     def observe(self, url, status, headers, text=""):
         scope = _scope(url)
@@ -116,7 +126,16 @@ class BinanceRequestGuard(SharedRequestBudget):
             return
         headers = {str(key).lower(): str(value) for key, value in headers.items()}
         now = time.time()
-        if status in {418, 429}:
+        # A public data gateway can forward Binance's JSON error under a different HTTP status.
+        public_limit = False
+        if (isinstance(text, str) and "-1003" in text[:1024] and status not in {418, 429}
+                and urlsplit(url).path.endswith(("/klines", "/ticker/24hr", "/ticker/price", "/premiumIndex", "/exchangeInfo"))):
+            try:
+                body = json.loads(text)
+                public_limit = isinstance(body, dict) and str(body.get("code")) == "-1003"
+            except ValueError:
+                pass
+        if status in {418, 429} or public_limit:
             delays = []
             retry = headers.get("retry-after", "")
             try:
@@ -135,7 +154,7 @@ class BinanceRequestGuard(SharedRequestBudget):
             logger.warning("Binance REST cooldown: scope=%s path=%s status=%s retry_after_sec=%s",
                            scope, urlsplit(url).path, status, math.ceil(seconds))
             self._extend(scope, "ban", seconds)
-            raise BinanceRateLimitError(seconds, f"HTTP {status}")
+            raise BinanceRateLimitError(seconds, "Binance -1003" if public_limit else f"HTTP {status}")
         try:
             weight = int(headers.get("x-mbx-used-weight-1m", "0"))
             ceiling = max(1, int(os.getenv("BINANCE_REST_WEIGHT_SOFT_LIMIT", "1800")))
@@ -158,7 +177,7 @@ def guarded_binance_request(request, url, *, method="GET", public=True, **kwargs
         from app.utils.exchange_request_guard import guarded_exchange_request
 
         return guarded_exchange_request(request, url, method=method, **kwargs)
-    binance_request_guard.before_request(url, method, public=public)
+    binance_request_guard.before_request(url, method, public=public, params=kwargs.get("params"))
     response = traced_binance_request(lambda: request(url, **kwargs), url, method)
     try:
         binance_request_guard.observe(

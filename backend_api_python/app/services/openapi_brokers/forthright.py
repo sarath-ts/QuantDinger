@@ -14,8 +14,11 @@ import time
 import threading
 import uuid
 import requests
+from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_DOWN
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -25,10 +28,65 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
 
 from .base import BrokerApiError, BrokerOrderResult, _HttpClient
 from .symbols import equity_symbol
+from .forthright_orders import ForthrightOrders, stock_parameters
 from app.utils.broker_order_validation import order_number
+from app.utils.request_priority import Priority, current_priority, request_priority
 
-_request_lock = threading.Lock()
-_next_request = {}
+
+_protective_dispatch = ContextVar("forthright_protective_dispatch", default=False)
+
+
+@contextmanager
+def protective_dispatch():
+    """Boost the risk check and submission together, without bypassing the gateway interval."""
+    token = _protective_dispatch.set(True)
+    try:
+        yield
+    finally:
+        _protective_dispatch.reset(token)
+
+
+class _RequestPacer:
+    def __init__(self) -> None:
+        self._turn = threading.Condition()
+        self._waiting = []
+        self._sleeping = False
+        self._next_request = 0.0
+
+    def wait(self) -> None:
+        # Age regular reads into the queue after four slots. The sleeper only
+        # paces the gateway, it does not own the next slot until it wakes up.
+        with self._turn:
+            critical = current_priority() == Priority.CRITICAL
+            # A stop may pass recent status reads, but older fills still get a turn.
+            offset = -2.1 if _protective_dispatch.get() else (0 if critical else 4.2)
+            ticket = (time.monotonic() + offset, object())
+            self._waiting.append(ticket)
+            try:
+                while True:
+                    if self._sleeping or min(self._waiting, key=lambda item: item[0]) is not ticket:
+                        self._turn.wait()
+                        continue
+                    delay = self._next_request - time.monotonic()
+                    if delay <= 0:
+                        self._next_request = time.monotonic() + 1.05
+                        return
+                    self._sleeping = True
+                    self._turn.release()
+                    try:
+                        time.sleep(delay)
+                    finally:
+                        self._turn.acquire()
+                        self._sleeping = False
+                        self._turn.notify_all()
+                    self._next_request = 0
+            finally:
+                self._waiting.remove(ticket)
+                self._turn.notify_all()
+
+
+_request_pacers_lock = threading.Lock()
+_request_pacers = defaultdict(_RequestPacer)
 
 GATEWAYS = {
     "sandbox": "https://test-openapi-gw.techfx88.com",
@@ -63,7 +121,7 @@ class ForthrightConfig:
     gateway_environment: str | None = None
 
 
-class ForthrightClient(_HttpClient):
+class ForthrightClient(ForthrightOrders, _HttpClient):
     exchange_id = "forthright"
 
     def __init__(self, config: ForthrightConfig, *, strategy_units=False):
@@ -100,6 +158,18 @@ class ForthrightClient(_HttpClient):
         self._prefix = "/future/trade" if self.is_futures else "/stock/trade"
         self._device_mac = ":".join(f"{uuid.getnode():012X}"[i:i + 2] for i in range(0, 12, 2))
         self._contracts = None
+        self.authorization_observer = None
+        self.authorization_guard = None
+
+    def _observe_authorization(self, state, started_at):
+        if self.authorization_observer is not None:
+            try:
+                self.authorization_observer(state, started_at)
+            except Exception as exc:
+                # Recording status must never mask or retry a broker response.
+                logging.getLogger(__name__).warning(
+                    "Forthright authorization observation could not be saved (%s)", type(exc).__name__,
+                )
 
     def _headers(self, path: str, body: bytes, *, created=None, nonce=None) -> dict:
         # Forthright requires a SHA-256 Content-Digest of the exact HTTP body,
@@ -124,21 +194,29 @@ class ForthrightClient(_HttpClient):
                 "Device-Mac": self._device_mac, "Version": "1.0.0"}
 
     def _post(self, path: str, payload: dict):
-        mutating = path.endswith(("/place_order", "/cancel_order"))
+        mutating = path.endswith(("/place_order", "/cancel_order", "/modify_order",
+                                  "/place_strategy_order", "/cancel_strategy_order"))
         error_key = "brokerAccounts.forthright." + ("executionUnknown" if mutating else "serviceUnavailable")
-        # Pace all clients sharing an application, including concurrent UI reads.
-        with _request_lock:
-            rate_key = (self.base_url, self.config.app_id)
-            delay = _next_request.get(rate_key, 0) - time.monotonic()
-            if delay > 0:
-                time.sleep(delay)
-            _next_request[rate_key] = time.monotonic() + 1.05
+        # Share pacing across clients for this gateway and application.
+        with _request_pacers_lock:
+            pacer = _request_pacers[self.base_url, self.config.app_id]
+        queued = time.monotonic()
+        pacer.wait()
+        ready = time.monotonic()
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+        started_at = datetime.now(timezone.utc)
         try:
             response = self.session.post(self.base_url + path, data=body, headers=self._headers(path, body),
                                          timeout=self.timeout, allow_redirects=False)
         except requests.RequestException as exc:
             raise ConnectionError(error_key) from exc
+        finally:
+            elapsed = time.monotonic() - ready
+            if mutating or ready - queued >= 2 or elapsed >= 2:
+                logging.getLogger(__name__).info(
+                    "Forthright request timing method=%s pace_ms=%.1f request_ms=%.1f",
+                    path.rsplit("/", 1)[-1], (ready - queued) * 1000, elapsed * 1000,
+                )
         if getattr(response, "status_code", 200) >= 500:
             raise ConnectionError(error_key)
         try:
@@ -155,6 +233,17 @@ class ForthrightClient(_HttpClient):
                     "forthright order failed: code=%s http_status=%s reason=%s",
                     details["code"], details["http_status"], details["message"],
                 )
+            if code == 10000 and path in {"/account/unlock", "/account/second_auth"}:
+                message = details["message"].lower()
+                if any(word in message for word in ("locked out", "is locked", "been locked", "too many", "锁定")):
+                    self._observe_authorization("unknown", started_at)
+                    raise BrokerApiError("brokerAccounts.forthright.unlockLimited")
+                if path == "/account/unlock" and ("password" in message or "密码" in message):
+                    self._observe_authorization("unknown", started_at)
+                    raise BrokerApiError("brokerAccounts.forthright.passwordRejected")
+                if path == "/account/second_auth" and any(word in message for word in ("verification", "sms", "验证码")):
+                    self._observe_authorization("needs_sms", started_at)
+                    raise BrokerApiError("brokerAccounts.forthright.smsRejected")
             if code == 10000:
                 exc = ConnectionError(error_key)
                 exc.broker_details = details
@@ -164,16 +253,23 @@ class ForthrightClient(_HttpClient):
             if code == 10008:
                 raise BrokerApiError("brokerAccounts.forthright.serviceUnavailable")
             if code == 10003:
+                self._observe_authorization("needs_sms", started_at)
                 raise BrokerApiError("brokerAccounts.forthright.secondAuthRequired")
             if code == 10005:
+                self._observe_authorization("unknown", started_at)
                 raise BrokerApiError("brokerAccounts.forthright.unlockRequired")
-            if code == "ip_forbidden":
+            if code in (10024, 10025, 10026):
+                reason = {10024: "queryDenied", 10025: "tradeDenied", 10026: "quoteDenied"}[code]
+                raise BrokerApiError("brokerAccounts.forthright." + reason)
+            if code in ("ip_forbidden", 10004):
                 raise BrokerApiError("brokerAccounts.forthright.ipForbidden")
             # Upstream text can echo credentials; retain only a bounded status code.
             safe_code = str(code) if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(code)) else "invalid_response"
             exc = BrokerApiError(f"Forthright API error {safe_code}")
             exc.broker_details = details
             raise exc
+        if path in {"/account/unlock", "/account/second_auth"}:
+            self._observe_authorization("verified", started_at)
         return result.get("data")
 
     @staticmethod
@@ -220,9 +316,14 @@ class ForthrightClient(_HttpClient):
         return accounts
 
     def _query(self, method: str, **payload):
-        return self._post(f"{self._prefix}/{method}", {"trade_account": self.account_id, **payload})
+        return self._post(f"{self._prefix}/{method}", {**payload, "trade_account": self.account_id})
 
+    @request_priority()
     def _trade(self, method, **payload):
+        if self.authorization_guard is not None:
+            self.authorization_guard()
+        if "exchange_code" in payload and method in ("place_order", "place_strategy_order"):
+            self.require_allowed(payload)
         try:
             return self._query(method, **payload)
         except BrokerApiError as exc:
@@ -264,12 +365,13 @@ class ForthrightClient(_HttpClient):
         self.connected = True
         return True
 
-    def unlock(self, sms_code=""):
+    def unlock(self, sms_code="", *, trade_password=None):
         payload = {"trade_account": self.account_id, "trade_account_type": self.config.account_type}
         if sms_code:
             self._post("/account/second_auth", {**payload, "sms_code": str(sms_code)})
         else:
-            self._post("/account/unlock", {**payload, "password": self.config.trade_password})
+            password = self.config.trade_password if trade_password is None else trade_password
+            self._post("/account/unlock", {**payload, "password": password})
         return True
 
     def get_connection_status(self):
@@ -491,7 +593,7 @@ class ForthrightClient(_HttpClient):
     def _client_id(value):
         return hashlib.sha256(str(value).encode()).hexdigest()[:16] if value else ""
 
-    def _place(self, *, symbol, side, quantity, market_type="USStock", price=0,
+    def _order_payload(self, *, symbol, side, quantity, market_type="USStock", price=0,
                order_type="market", client_order_id="", reference_price=0, **kwargs):
         quantity = order_number(quantity)
         price = order_number(price, allow_zero=order_type != "limit")
@@ -530,12 +632,29 @@ class ForthrightClient(_HttpClient):
         else:
             payload.update(exchange_code=exchange, order_type="LO" if order_type == "limit" else "MO",
                            order_valid_type="0", external_serial_no=str(client_order_id)[:64])
-        data = self._trade("place_order", **payload)
+        return payload
+
+    def _place(self, *, client_order_id="", stock_options=None, **kwargs):
+        payload = self._order_payload(client_order_id=client_order_id, **kwargs)
+        if self.is_futures:
+            if stock_options:
+                raise ValueError("brokerAccounts.invalidOrder")
+            contract = next(c for c in self._contracts if c["prodCode"] == payload["product_code"])
+            if contract.get("marketCode") in {"HKIF", "HKMF"}:
+                now = datetime.now(ZoneInfo("Asia/Hong_Kong")).strftime("%H%M")
+                close = "1830" if contract.get("instmntCode") in {"CUS", "MCS"} else "1630"
+                payload["options"] = int(not "0300" <= now <= close)
+        else:
+            payload.update(stock_parameters(payload, stock_options))
+        strategy = "strategy_type" in payload
+        data = self._trade("place_strategy_order" if strategy else "place_order", **payload)
         if not isinstance(data, dict):
             raise ConnectionError("brokerAccounts.forthright.executionUnknown")
         if self.is_futures and data.get("returnCode") not in (None, 0):
             raise BrokerApiError(f"Forthright order rejected ({int(data['returnCode'])})")
         order_id = str(data.get("extOrderId") or data.get("orderId") or "") if self.is_futures else str(data.get("order_id") or "")
+        if strategy:
+            order_id = str(data.get("strategy_relation_id") or "")
         if not order_id:
             raise ConnectionError("brokerAccounts.forthright.executionUnknown")
         return BrokerOrderResult(True, order_id=order_id, status="submitted",
@@ -677,7 +796,7 @@ class ForthrightClient(_HttpClient):
 
     def get_transactions(self, symbol="", limit=100):
         if self.is_futures:
-            raise ValueError("brokerAccounts.forthright.unsupportedMarket")
+            return self._future_transactions(symbol, limit)
         rows = []
         for method, params in (("history_match", self._dates()), ("today_match", {})):
             data = self._query(method, **params)
@@ -758,11 +877,33 @@ class ForthrightClient(_HttpClient):
     def get_order_status(self, order_id):
         return self._result(self._order(self._find_order(order_id=str(order_id))))
 
+    def today_filled_orders(self, order_ids):
+        """Only unambiguous terminal equity fills are reusable within one reconciliation pass."""
+        if self.is_futures or not order_ids:
+            return {}
+        data = self._query("today_order")
+        found, seen = {}, set()
+        for row in self._rows([] if data is None else data):
+            key = str(row.get("order_id") or "")
+            if key not in order_ids:
+                continue
+            if key in seen:
+                found.pop(key, None)
+                continue
+            seen.add(key)
+            if (str(row.get("order_status")) != "8" or row.get("side") not in ("B", "S")
+                    or row.get("exchange_code") not in ("HK", "US") or not row.get("product_code")):
+                continue
+            order = self._order(row)
+            if order["filled_qty"] > 0 and order["filled_avg_price"] > 0:
+                found[key] = order
+        return found
+
     def get_order_status_by_client_id(self, client_order_id):
         expected = self._client_id(client_order_id) if self.is_futures else client_order_id
         return self._result(self._order(self._find_order(client_order_id=expected)))
 
-    def _find_order(self, *, order_id="", client_order_id=""):
+    def _find_order(self, *, order_id="", client_order_id="", current_only=False):
         def matches(row):
             identity = row.get("extOrderId") or row.get("orderId") if self.is_futures else row.get("order_id")
             client_id = row.get("clOrderId") if self.is_futures else row.get("external_serial_no")
@@ -775,6 +916,8 @@ class ForthrightClient(_HttpClient):
         for row in current:
             if matches(row):
                 return row
+        if current_only:
+            raise BrokerApiError("brokerAccounts.orderUnavailable")
         for row in self._history():
             if matches(row):
                 return row
