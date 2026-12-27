@@ -154,6 +154,7 @@ def validate_exchange_environment(exchange_id: str, environment: str, market_sco
         "tiger": {"live", "demo"},
         "webull": {"live", "testnet"},
         "forthright": {"live", "testnet"},
+        "zerodha": {"live"},
     }
     if env not in allowed.get(ex, {"live"}):
         if ex == "htx" and env != "live":
@@ -377,6 +378,9 @@ def create_client(exchange_config: Dict[str, Any], *, market_type: str = "swap")
     if exchange_id == "webull":
         return create_webull_client({**exchange_config, "environment": "sandbox" if is_demo else "live"})
 
+    if exchange_id == "zerodha":
+        return create_zerodha_client(exchange_config)
+
     raise LiveTradingError(f"Unsupported exchange_id: {exchange_id}")
 
 
@@ -547,6 +551,22 @@ def create_webull_client(exchange_config: Dict[str, Any]):
     ))
     if not client.connect():
         raise LiveTradingError("brokerAccounts.connectFailed")
+    return client
+
+
+def create_zerodha_client(exchange_config: Dict[str, Any]):
+    from app.services.openapi_brokers import ZerodhaClient, ZerodhaConfig
+
+    api_key = _get(exchange_config, "api_key", "apiKey")
+    api_secret = _get(exchange_config, "api_secret", "apiSecret", "secret_key", "secret")
+    if not api_key or not api_secret:
+        raise LiveTradingError("brokerAccounts.credentialsRequired")
+    client = ZerodhaClient(ZerodhaConfig(
+        api_key=api_key,
+        api_secret=api_secret,
+        kite_user_id=_get(exchange_config, "kite_user_id", "kiteUserId", "account_id"),
+    ))
+    client.connect()
     return client
 
 

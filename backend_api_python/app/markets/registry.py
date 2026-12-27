@@ -26,6 +26,7 @@ MARKET_ORDER = [
     "Forex",
     "Futures",
     "MOEX",
+    "INStock",
 ]
 
 _RUNTIME_ENV_CACHE: Dict[str, str] = {}
@@ -204,6 +205,31 @@ MARKET_MODULES: Dict[str, MarketModule] = {
         base_currency="RUB",
         features=["research", "paper"],
         data_requirements=[],
+        supports={"spot": True, "swap": False, "short": False, "session": "exchange-hours"},
+    ),
+    "INStock": MarketModule(
+        key="INStock",
+        label="India Stocks",
+        description="NSE and BSE equities and indices.",
+        asset_class="equity",
+        symbol_hint="RELIANCE",
+        base_currency="INR",
+        features=["research", "backtest", "paper", "live"],
+        data_requirements=[
+            DataRequirement(
+                key="kite",
+                label="Zerodha Kite Connect",
+                setting_keys=["KITE_API_KEY", "KITE_API_SECRET"],
+                recommended=True,
+                purpose="live quotes and intraday K-lines (daily login)",
+            ),
+            DataRequirement(
+                key="yfinance",
+                label="Yahoo Finance fallback",
+                built_in=True,
+                purpose="historical K-lines when no Kite session is active",
+            ),
+        ],
         supports={"spot": True, "swap": False, "short": False, "session": "exchange-hours"},
     ),
 }

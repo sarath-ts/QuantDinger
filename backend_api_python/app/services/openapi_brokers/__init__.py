@@ -6,6 +6,7 @@ from .clients import (
     WebullConfig,
 )
 from .forthright import ForthrightClient, ForthrightConfig
+from .zerodha import ZerodhaClient, ZerodhaConfig
 
 __all__ = [
     "ForthrightClient",
@@ -15,4 +16,6 @@ __all__ = [
     "TigerConfig",
     "WebullClient",
     "WebullConfig",
+    "ZerodhaClient",
+    "ZerodhaConfig",
 ]

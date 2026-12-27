@@ -39,6 +39,8 @@ def _build_broker_markets() -> Dict[str, Dict[str, Set[str]]]:
         "tiger": {"USStock": {"spot"}, "HKStock": {"spot"}},
         "webull": {"USStock": {"spot"}},
         "forthright": {"USStock": {"spot"}, "HKStock": {"spot"}},
+        # Indian cash equities via Zerodha Kite Connect (delivery/CNC only).
+        "zerodha": {"INStock": {"spot"}},
     }
     for ex, capability in CRYPTO_VENUE_CAPABILITIES.items():
         matrix[ex] = {"Crypto": set(capability.market_types)}
@@ -55,7 +57,7 @@ BROKER_MARKETS: Dict[str, Dict[str, Set[str]]] = _build_broker_markets()
 # margin accounts, but neither _execute_ibkr_order nor _execute_alpaca_order
 # in pending_order_worker.py implement the short path (they reject any
 # signal containing 'short').
-LONG_ONLY_BROKERS: Set[str] = {"ibkr", "alpaca", "tiger", "webull"}
+LONG_ONLY_BROKERS: Set[str] = {"ibkr", "alpaca", "tiger", "webull", "zerodha"}
 
 
 # Map bot strategy type -> markets where that bot makes sense and can
@@ -68,15 +70,15 @@ LONG_ONLY_BROKERS: Set[str] = {"ibkr", "alpaca", "tiger", "webull"}
 BOT_TYPE_MARKETS: Dict[str, Set[str]] = {
     "grid":       {"Crypto"},
     "martingale": {"Crypto"},
-    "dca":        {"Crypto", "USStock", "HKStock"},
-    "trend":      {"Crypto", "USStock", "HKStock"},
+    "dca":        {"Crypto", "USStock", "HKStock", "INStock"},
+    "trend":      {"Crypto", "USStock", "HKStock", "INStock"},
 }
 
 
 # Markets we recognize as legal canonical values. Anything outside this set
 # is considered analysis/backtest-only (e.g. CNStock, HKStock, MOEX, Futures
 # generic) and may not be used for live strategies.
-LIVE_MARKET_CATEGORIES: Set[str] = {"Crypto", "USStock", "HKStock"}
+LIVE_MARKET_CATEGORIES: Set[str] = {"Crypto", "USStock", "HKStock", "INStock"}
 
 
 # ---------------------------------------------------------------------------

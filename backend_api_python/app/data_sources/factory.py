@@ -69,6 +69,12 @@ _MARKET_ALIASES: Dict[str, str] = {
     "rustocks": "MOEX",
     "russianstock": "MOEX",
     "russia": "MOEX",
+    "instock": "INStock",
+    "in_stock": "INStock",
+    "india": "INStock",
+    "indiastock": "INStock",
+    "nse": "INStock",
+    "bse": "INStock",
 }
 
 
@@ -84,7 +90,7 @@ class DataSourceFactory:
     _noise_interval_sec = _env_positive_int("LOG_DEDUPE_INTERVAL_SEC", 60)
     
     # Markets that pass through normalize_market unchanged.
-    _CANONICAL_MARKETS = ("Crypto", "Forex", "Futures", "USStock", "CNStock", "HKStock", "MOEX")
+    _CANONICAL_MARKETS = ("Crypto", "Forex", "Futures", "USStock", "CNStock", "HKStock", "MOEX", "INStock")
 
     @classmethod
     def _log_limited(cls, level: str, key: str, message: str, *args: Any) -> None:
@@ -117,7 +123,7 @@ class DataSourceFactory:
             logger.warning(
                 "DataSourceFactory.normalize_market(): empty market category — "
                 "falling back to 'Crypto'. Caller MUST supply an explicit market "
-                "(USStock / Forex / Futures / Crypto / CNStock / HKStock / MOEX). "
+                "(USStock / Forex / Futures / Crypto / CNStock / HKStock / MOEX / INStock). "
                 "This fallback is deprecated and will become a hard error.",
                 stack_info=False,
             )
@@ -204,6 +210,9 @@ class DataSourceFactory:
         elif market == 'MOEX':
             from app.data_sources.moex import MOEXDataSource
             return MOEXDataSource()
+        elif market == 'INStock':
+            from app.data_sources.in_stock import INStockDataSource
+            return INStockDataSource()
         else:
             raise UnsupportedMarketError(market)
     
@@ -273,7 +282,7 @@ class DataSourceFactory:
             klines = source.get_kline(symbol, timeframe, limit, before_time, after_time, **candle_options)
 
             if closed_only:
-                if m in {"USStock", "HKStock"}:
+                if m in {"USStock", "HKStock", "INStock"}:
                     from app.services.market_schedule import filter_closed_equity_klines
                     klines = filter_closed_equity_klines(klines, timeframe, m)
                 else:

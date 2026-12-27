@@ -117,6 +117,7 @@ ADVANCED_KEYS = {
     'TRADING_ECONOMICS_CLIENT', 'TRADING_ECONOMICS_KEY',
     'COINGLASS_API_KEY', 'CRYPTOQUANT_API_KEY', 'TIINGO_API_KEY',
     'TWELVE_DATA_API_KEY', 'ADANOS_API_KEY',
+    'KITE_API_KEY', 'KITE_API_SECRET', 'KITE_USER_ID',
     # Agent and AI runtime tuning
     'AGENT_JOBS_MAX_WORKERS', 'AI_ENSEMBLE_MODELS',
     # Distributed strategy runtime tuning
@@ -1060,6 +1061,29 @@ CONFIG_SCHEMA = {
                 'link': 'https://twelvedata.com/apikey',
                 'link_text': 'settings.link.getApiKey',
                 'description': 'Twelve Data API key for CN/HK stock K-lines (free 800 credits/day)'
+            },
+            {
+                'key': 'KITE_API_KEY',
+                'label': 'Zerodha Kite API Key',
+                'type': 'password',
+                'required': False,
+                'link': 'https://developers.kite.trade/apps',
+                'link_text': 'settings.link.getApiKey',
+                'description': 'Kite Connect app API key for India (NSE/BSE) quotes and K-lines. Set the app redirect URL to <your QuantDinger URL>/api/kite/callback, then open /api/kite/login once each trading day to refresh the session.'
+            },
+            {
+                'key': 'KITE_API_SECRET',
+                'label': 'Zerodha Kite API Secret',
+                'type': 'password',
+                'required': False,
+                'description': 'Kite Connect app API secret; used only to exchange the daily login token.'
+            },
+            {
+                'key': 'KITE_USER_ID',
+                'label': 'Zerodha Client ID (optional)',
+                'type': 'text',
+                'required': False,
+                'description': 'When set, only a Kite login by this Zerodha client ID is accepted for the market-data session.'
             },
             {
                 'key': 'CRYPTO_PUBLIC_TIMEOUT',

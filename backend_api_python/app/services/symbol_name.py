@@ -30,7 +30,7 @@ logger = get_logger(__name__)
 # Kept here as a local constant to avoid importing a routes module from a
 # service module (circular-import hazard).
 _CACHEABLE_MARKETS = frozenset({
-    'Crypto', 'USStock', 'CNStock', 'HKStock', 'Forex', 'Futures', 'MOEX',
+    'Crypto', 'USStock', 'CNStock', 'HKStock', 'Forex', 'Futures', 'MOEX', 'INStock',
 })
 
 
@@ -189,6 +189,27 @@ def _resolve_name_from_yfinance(symbol: str) -> Optional[str]:
         return None
 
 
+def _resolve_in_stock_name(symbol: str) -> Optional[str]:
+    """NSE/BSE company name from the Kite instrument dump, falling back to Yahoo."""
+    from app.services.kite.symbols import parse_in_symbol, yahoo_symbol
+    exchange, tradingsymbol = parse_in_symbol(symbol)
+    if not tradingsymbol:
+        return None
+    try:
+        from app.services.kite import KiteApi, deployment_kite_app, load_session
+        from app.services.kite.instruments import lookup
+        app = deployment_kite_app()
+        session = load_session(app)
+        if session is not None:
+            item = lookup(KiteApi(app.api_key, session.access_token), exchange, tradingsymbol)
+            if item and item.name:
+                return item.name
+    except Exception as e:
+        logger.debug(f"Kite name resolve failed: {symbol}: {e}")
+    yf_sym = yahoo_symbol(symbol)
+    return _resolve_name_from_yfinance(yf_sym) if yf_sym else None
+
+
 def _resolve_name_from_finnhub(symbol: str) -> Optional[str]:
     """
     Finnhub company profile (requires FINNHUB_API_KEY).
@@ -281,6 +302,12 @@ def resolve_symbol_name(market: str, symbol: str) -> Optional[str]:
         except Exception as e:
             logger.debug(f"MOEX name resolve failed: {symbol}: {e}")
         return s
+
+    if m == 'INStock':
+        ext = _resolve_in_stock_name(s)
+        if ext:
+            persist_seed_name(m, s, ext)
+        return ext or s
 
     # Crypto/Forex/Futures: fall back to returning the symbol itself. We
     # intentionally do NOT cache these — persist_seed_name skips name==symbol

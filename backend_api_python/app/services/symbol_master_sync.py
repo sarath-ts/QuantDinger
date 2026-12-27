@@ -127,6 +127,24 @@ STATIC_MARKET_ROWS = [
     SymbolMasterRow("MOEX", "MGNT", "Magnit", "MOEX", "RUB"),
     SymbolMasterRow("MOEX", "SNGS", "Surgutneftegas", "MOEX", "RUB"),
     SymbolMasterRow("MOEX", "PLZL", "Polyus", "MOEX", "RUB"),
+    SymbolMasterRow("INStock", "NIFTY 50", "NIFTY 50 Index", "NSE", "INR", asset_class="index"),
+    SymbolMasterRow("INStock", "NIFTY BANK", "NIFTY Bank Index", "NSE", "INR", asset_class="index"),
+    SymbolMasterRow("INStock", "RELIANCE", "Reliance Industries", "NSE", "INR"),
+    SymbolMasterRow("INStock", "HDFCBANK", "HDFC Bank", "NSE", "INR"),
+    SymbolMasterRow("INStock", "ICICIBANK", "ICICI Bank", "NSE", "INR"),
+    SymbolMasterRow("INStock", "INFY", "Infosys", "NSE", "INR"),
+    SymbolMasterRow("INStock", "TCS", "Tata Consultancy Services", "NSE", "INR"),
+    SymbolMasterRow("INStock", "BHARTIARTL", "Bharti Airtel", "NSE", "INR"),
+    SymbolMasterRow("INStock", "ITC", "ITC", "NSE", "INR"),
+    SymbolMasterRow("INStock", "LT", "Larsen & Toubro", "NSE", "INR"),
+    SymbolMasterRow("INStock", "SBIN", "State Bank of India", "NSE", "INR"),
+    SymbolMasterRow("INStock", "HINDUNILVR", "Hindustan Unilever", "NSE", "INR"),
+    SymbolMasterRow("INStock", "KOTAKBANK", "Kotak Mahindra Bank", "NSE", "INR"),
+    SymbolMasterRow("INStock", "AXISBANK", "Axis Bank", "NSE", "INR"),
+    SymbolMasterRow("INStock", "BAJFINANCE", "Bajaj Finance", "NSE", "INR"),
+    SymbolMasterRow("INStock", "MARUTI", "Maruti Suzuki India", "NSE", "INR"),
+    SymbolMasterRow("INStock", "M&M", "Mahindra & Mahindra", "NSE", "INR"),
+    SymbolMasterRow("INStock", "SUNPHARMA", "Sun Pharmaceutical Industries", "NSE", "INR"),
 ]
 
 
@@ -870,6 +888,30 @@ def fetch_moex_symbols() -> List[SymbolMasterRow]:
     return _unique_rows(rows)
 
 
+def fetch_in_stock_symbols() -> List[SymbolMasterRow]:
+    """NSE/BSE equities and indices from the Kite instrument dump, with a static fallback."""
+    rows = _static_rows("INStock")
+    try:
+        from app.services.kite import KiteApi, deployment_kite_app, load_session
+        from app.services.kite.instruments import equities
+        app = deployment_kite_app()
+        session = load_session(app)
+        if session is None:
+            logger.info("INStock symbol sync: no active Kite session, using static fallback")
+            return _unique_rows(rows)
+        api = KiteApi(app.api_key, session.access_token)
+        for exchange in ("NSE", "BSE"):
+            for item in equities(api, exchange):
+                symbol = item.tradingsymbol if exchange == "NSE" else f"{item.tradingsymbol}.BO"
+                rows.append(SymbolMasterRow(
+                    "INStock", symbol, item.name or item.tradingsymbol, exchange, "INR",
+                    asset_class="index" if item.segment == "INDICES" else "equity",
+                ))
+    except Exception as e:
+        logger.warning("INStock symbol source unavailable, using static fallback: %s", e)
+    return _unique_rows(rows)
+
+
 FETCHERS = {
     "CNStock": fetch_cn_stock_symbols,
     "HKStock": fetch_hk_stock_symbols,
@@ -878,6 +920,7 @@ FETCHERS = {
     "Forex": fetch_forex_symbols,
     "Futures": fetch_futures_symbols,
     "MOEX": fetch_moex_symbols,
+    "INStock": fetch_in_stock_symbols,
 }
 
 

@@ -464,6 +464,10 @@ def _apply_init_sql(logger, *, strict: bool = False):
                 conn, logger, name="catalog-names-20261203",
                 path=Path(__file__).resolve().parent.parent.parent / "migrations" / "20261203_catalog_names.sql",
             )
+            _apply_migration_component(
+                conn, logger, name="kite-sessions-20261203",
+                path=Path(__file__).resolve().parent.parent.parent / "migrations" / "20261203_kite_sessions.sql",
+            )
         logger.info("Database bootstrap components are current")
         _migration_progress("all components complete")
     except Exception as exc:

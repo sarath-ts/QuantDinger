@@ -19,6 +19,7 @@ _MARKETS = {
     "forex": "Forex",
     "futures": "Futures",
     "moex": "MOEX",
+    "instock": "INStock",
 }
 _CRYPTO_MARKET_TYPES = {"spot", "swap"}
 
@@ -65,6 +66,12 @@ def parse_instrument(value: object, *, default_market: str = "") -> InstrumentSp
             from app.services.openapi_brokers.symbols import equity_symbol
 
             symbol = equity_symbol(symbol, market)
+        elif market == "INStock":
+            from app.services.kite.symbols import canonical_in_symbol
+
+            symbol = canonical_in_symbol(symbol)
+            if not symbol:
+                raise InstrumentParseError(f"strategyV2.instrumentInvalid:{raw}")
 
     return InstrumentSpec(
         market=market,
@@ -106,6 +113,8 @@ def infer_market(symbol: str) -> str:
         return "CNStock"
     if re.fullmatch(r"\d{6}", value):
         return "CNStock"
+    if value.endswith((".NS", ".BO")):
+        return "INStock"
     if re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,14}", value):
         return "USStock"
     return ""
